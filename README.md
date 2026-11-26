@@ -46,16 +46,7 @@ Without this file the program still runs, but nobody can log in as admin.
 | `güncelle` | admin    | Change the answer to a question       |
 | `çık`      | anyone   | Quit                                  |
 
-## Files
 
-| File              | Description                                             |
-|-------------------|---------------------------------------------------------|
-| `test_updated.c`  | Current version of the program                          |
-| `test_old.c`      | Earlier version, kept for reference                     |
-| `ROADMAP.md`      | Project goals and progress                              |
-| `kayıt dosyası`   | Learned questions and answers (created at runtime)      |
-| `öneriler`        | Unknown questions suggested by users (created at runtime) |
-| `yetkililer`      | Admin credentials (you create this; not in the repo)    |
 
 ## Status
 
