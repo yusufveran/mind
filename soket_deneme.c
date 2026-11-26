@@ -5,20 +5,10 @@
 #include <sys/socket.h>
 #include <netdb.h>
 
-struct satir_tampon {
-    char veri[255];
-    int dolu;
-    int satir_no;
-};
-
-void parca_isle(struct satir_tampon *tampon,char parca[],int n);
-
 int sayac = 0;
 
 int main(void)
 {
-
-
     struct addrinfo ipucu, *liste, *p;
     /*adres bilgilerimiz bu struct'ta kayıtlı*/
 
@@ -111,10 +101,6 @@ int main(void)
     send(baglanan,"hoş geldin\n",strlen("hoş geldin\n"),0);
     char tampon[256];
     
-    struct satir_tampon st;
-    st.dolu = 0;
-    st.satir_no = 1;
-
     while (1)
     {
         int n = recv(baglanan,tampon,sizeof(tampon)-1,0);
@@ -128,7 +114,10 @@ int main(void)
             printf("karşı taraf bağlantıyı kesti\n");
             break;
         }
-        parca_isle(&st, tampon, n);
+        tampon[n] = '\0' ;
+        printf("%s",tampon);
+        send(baglanan,tampon,n,0);
+        fflush(stdout);
     }
     close(baglanan);
     }
@@ -137,27 +126,4 @@ int main(void)
 
     return 0;
     
-}
-
-void parca_isle(struct satir_tampon *tampon,char parca[],int n)
-{
-
-for (int d=0;d < n;d++)
-{
-    if (parca[d] != '\n' && tampon->dolu < 254) 
-    {
-        tampon->veri[tampon->dolu] = parca[d];  
-        tampon->dolu++;
-    }
-            
-    else if (parca[d] == '\n') 
-    {
-        tampon->veri[tampon->dolu] = '\0';
-        printf("%d.girdi = %s\n",tampon->satir_no,tampon->veri);
-        tampon->dolu = 0;
-        tampon->satir_no++;
-    }
-        
-}
-
 }

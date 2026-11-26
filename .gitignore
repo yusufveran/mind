@@ -8,7 +8,6 @@ deneme2
 program
 soket_deneme
 istemci_deneme
-satir_deneme
 *.o
 
 # çalışma zamanı verisi ve şifreler

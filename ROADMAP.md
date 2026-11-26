@@ -27,24 +27,15 @@ only ask questions.
    replaced instead of skipped.
 9. **[POSTPONED] Suggestions and admin approval**: Unknown questions are already written
    to a suggestions file. Admin approval will come after 13.2.
-10. **[IN PROGRESS] Server and website**: Records live on a server written in C, and
-    other people use the program from a web browser.
+10. **[IN PROGRESS] Client–server split (real protection)**: Records live on a server;
+    users connect with a client over POSIX sockets.
     - 10.1 **[DONE]** Separate logic from I/O: an `isle(session, input, output)`
       function and a session struct holding login state.
-    - 10.2 **[DONE]** Learn sockets with a separate echo server/client.
-    - 10.3 **[DONE]** Line protocol: TCP is a byte stream, so incoming bytes are
-      collected in a buffer until `\n`.
-    - 10.4 **[DONE]** Connect: server receives a line → `isle()` → sends the reply
-      (one or more lines, then an empty line). A C client reads replies byte by byte.
-    - 10.5 **[DONE]** Browser: the server speaks HTTP. It reads the question from
-      `GET /?soru=...` (URL decoding), skips the headers up to the empty line, and
-      returns a small HTML page with a form and the answer.
-    - 10.6 Sessions with cookies: each browser gets an id, and the server keeps one
-      session struct per id, so admin login and multi-step flows work in the browser.
-    - 10.7 Security and robustness: overflow checks, malformed requests, plain-text
-      passwords, concurrent file writes.
-    - 10.8 Deployment: a VPS (or home machine + port forwarding), Caddy/nginx in front
-      for HTTPS, and the server started automatically.
+    - 10.2 **[IN PROGRESS]** Learn sockets with a separate echo server/client.
+    - 10.3 Line protocol: TCP is a byte stream, so a helper reads until `\n`.
+    - 10.4 Connect: server receives a line → `isle()` → sends the reply.
+    - 10.5 Move login and admin state to the server, per connection.
+    - 10.6 Multiple clients (`fork`, then `select`/threads); handle concurrent file writes.
 11. **(Optional) Real database**: SQLite instead of the record file.
 12. **Fetching information from the internet**: libcurl and JSON parsing, learned first
     in a separate small project.

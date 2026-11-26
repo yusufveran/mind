@@ -5,8 +5,6 @@
 #include <sys/socket.h>
 #include <netdb.h>
 
-int satir_oku(int fd, char satir[], int boyut);
-int cevap_oku(int fd);
 
 int main(void)
 {
@@ -73,86 +71,46 @@ int main(void)
 
     char tampon[256];
 
-    /*hoş geldin mesajı da bir cevap gibi geliyor: satırlar + boş satır*/
-    if (cevap_oku(fd) <= 0)
+    int x = recv(fd,tampon,sizeof(tampon)-1,0);
+    if (x == 0)
     {
-        printf("sunucu bağlantıyı kapattı\n");
+        printf("%s","sunucu bağlantıyı kapattı\n");
         close(fd);
         return 1;
     }
+    if (x == -1)
+    {
+        perror("recv");
+        close(fd);
+        return 1;
+    }
+    tampon[x] = '\0';
+    printf("%s",tampon);
+
 
     while (1)
     {
-        printf("> ");
-        fflush(stdout);   //"> "nin sonunda \n yok, beklemeden ekrana çıksın
+    if (fgets(tampon,sizeof(tampon),stdin) == NULL)
+    {
+        break;
+    }
+    send(fd,tampon,strlen(tampon),0);
 
-        if (fgets(tampon,sizeof(tampon),stdin) == NULL)
-        {
-            break;   //Ctrl+D
-        }
-        send(fd,tampon,strlen(tampon),0);
-
-        if (cevap_oku(fd) <= 0)   //0 = sunucu kapattı (ör. "çık"), -1 = hata
-        {
-            printf("sunucu bağlantıyı kapattı\n");
-            break;
-        }
+    int n = recv(fd,tampon,sizeof(tampon)-1,0);
+    if (n == -1)
+    {
+        perror("recv");
+        break;
+    }
+    if (n == 0)
+    {
+        printf("sunucu bağlantıyı kapattı\n");
+        break;
+    }
+    tampon[n] = '\0';
+    printf("%s",tampon);
     }
 
     close(fd);
     return 0;
-}
-
-/*sunucudan TEK satır okur (\n'ye kadar), \n'siz ve '\0' ile bitmiş halde satir'a yazar*/
-/*1 = satır geldi, 0 = sunucu bağlantıyı kapattı, -1 = hata*/
-/*recv'den her seferinde 1 bayt istiyoruz: böylece satırın ötesini hiç okumuyoruz, saklanacak artık kalmıyor*/
-int satir_oku(int fd, char satir[], int boyut)
-{
-    int dolu = 0;
-
-    while (1)
-    {
-        char c;
-        int n = recv(fd, &c, 1, 0);   //&c: "gelen baytı c'nin içine yaz"
-        if (n <= 0)
-        {
-            return n;
-        }
-
-        if (c == '\n')   //satır bitti
-        {
-            satir[dolu] = '\0';
-            return 1;
-        }
-
-        if (dolu < boyut - 1)   //'\0'a yer kalsın; sığmayan harfler atılır (parca_isle'deki gibi)
-        {
-            satir[dolu] = c;
-            dolu++;
-        }
-    }
-}
-
-/*sunucunun bir cevabını okuyup ekrana yazar: boş satır gelene kadar satır satır*/
-/*1 = cevap bitti, 0/-1 = bağlantı koptu (satir_oku'dan)*/
-int cevap_oku(int fd)
-{
-    char satir[512];
-
-    while (1)
-    {
-        int s = satir_oku(fd, satir, sizeof(satir));
-        if (s <= 0)
-        {
-            if (s == -1) perror("recv");
-            return s;
-        }
-
-        if (satir[0] == '\0')   //boş satır = cevap bitti
-        {
-            return 1;
-        }
-
-        printf("%s\n", satir);
-    }
 }
