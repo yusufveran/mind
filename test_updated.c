@@ -2,6 +2,10 @@
 
 #include <stdio.h>
 #include <string.h> 
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
 
 #define GIRDI_BOYUT 100   //main'in klavyeden okuduğu satırın boyutu
 #define CEVAP_BOYUT 300   //cevap dizisinin boyutu (dosyadan gelen cevap + önündeki yazı sığsın diye daha büyük)
@@ -22,6 +26,22 @@ struct oturum {
     int onay;                   //admin girişi onayı
     char bekleyen[GIRDI_BOYUT]; //bir sonraki adıma kadar saklanan şey
 };
+/*tarayıcının yolladığı satırlar bizim sorulardan uzun: kodlanmış Türkçe harf 6 karakter (ç → %C3%A7),*/
+/*User-Agent gibi başlıklar 100 karakteri rahat geçiyor*/
+#define ISTEK_BOYUT 1024
+#define KODLU_SORU_BOYUT 300   //url_coz'dan önceki soru (çözülünce kısalıyor)
+
+#define MAX_OTURUM 100
+struct oturum oturumlar[MAX_OTURUM];   //bütün tarayıcıların oturumları, bağlantı kapanınca silinmiyor
+int oturum_sayisi = 0;                 //şimdiye kadar kaç oturum açıldı (= sıradaki boş yer)
+
+struct satir_tampon {
+    char veri[ISTEK_BOYUT];
+    int dolu;
+    char soru[KODLU_SORU_BOYUT];
+    int satir_no;
+    int oturum_no;
+};
 
 /*fonksiyonlar*/
     int isle(struct oturum *o, char girdi[], char cevap[]);
@@ -34,6 +54,9 @@ struct oturum {
     void oneri(char soru[], char cevap[]);
     int unut(char soru[]);
     int guncelle(char soru[], char yeni_cevap[]);
+    int parca_isle(struct satir_tampon *tampon, int baglanan, char parca[], int n);
+    void url_coz(char s[]);
+    void yolla(int fd, char s[]);
 
 /*bilgi kayıt dosyaları*/
 
@@ -43,34 +66,133 @@ struct oturum {
 
 /*frontend: satırı okur, isle'ye verir, cevabı ekrana yazar. hiçbir karar vermez*/
 /*10.4'te fgets yerine "ağdan oku", printf yerine "ağa yaz" gelecek, isle değişmeyecek*/
-int main(){
+int sayac = 0;
 
-    struct oturum o = {0};   //durum = BOSTA, onay = 0
-    char girdi[GIRDI_BOYUT];
-    char cevap[CEVAP_BOYUT];
+int main(void)
+{
 
-    printf("bugün ne öğrenmek istersiniz?\n");
 
-    while (1) //sonsuz döngü
+    struct addrinfo ipucu, *liste, *p;
+    /*adres bilgilerimiz bu struct'ta kayıtlı*/
+
+    memset(&ipucu, 0,sizeof(ipucu));
+    /*stuct içini temizliyoruz*/
+
+    ipucu.ai_family = AF_UNSPEC;
+    /*IPV4 ve IPV6 farketmez*/
+
+    ipucu.ai_socktype = SOCK_STREAM;
+    /*TCP protokolü*/
+
+    ipucu.ai_flags = AI_PASSIVE;
+    /*sokete dinleme rolünü(server) veriyoruz*/
+
+    int r = getaddrinfo(NULL,"3490",&ipucu,&liste);
+    /*3490 portuna localhost olarak bağlıyoruz*/
+    /*aynı zamanda addrinfo ya adres bilgisini veriyoruz*/
+
+    if (r != 0)
     {
-        printf("> ");
+        fprintf(stderr,"getaddrinfo: %s\n", gai_strerror(r));
+        /*hata mesajı*/
+        return 1;
+    }
 
-        if (fgets(girdi,sizeof(girdi),stdin) == NULL)
+    int fd;
+
+    for (p = liste;p != NULL; p = p->ai_next)
+    {
+        fd = socket(p->ai_family,p->ai_socktype,p->ai_protocol);
+        /*socketi(uç) yerleştiriyoruz*/
+        
+        if (fd == -1)
         {
-            break; //NULL değerlerde program güvenlik için kendini durdurur
+            perror("socket");
+            continue;
         }
+        
+        int evet = 1;
+        
+        setsockopt(fd, SOL_SOCKET,SO_REUSEADDR, &evet,sizeof(evet));
+        /*soketin ayarlarını düzeltiyoruz*/
 
-        if (isle(&o,girdi,cevap) == 0)   //0 = kullanıcı çıkmak istedi
+        if (bind(fd,p->ai_addr,p->ai_addrlen) == -1)
         {
+            /*soketi porta bağlıyoruz şuan temelde sunucumuz oluştu*/
+
+            perror("bind");
+            close(fd);
+            continue;
+        }
+        
+
+        printf("soket acildi, fd=%d\n",fd);
+        break;
+    }
+
+    freeaddrinfo(liste);
+
+    if (p == NULL)
+    {
+    fprintf(stderr,"hicbirine baglanamadım\n");
+    /*hata mesajı*/
+    return 1;
+    }
+
+    if (listen(fd,10) == -1)
+    {
+        perror("listen");
+        close(fd);
+        return 1;
+    }
+   
+    while (1)
+    {
+    
+    printf("dinliyorum (fd=%d)\n",fd);
+    int baglanan = accept(fd,NULL,NULL);
+    if (baglanan == -1)
+    {
+        perror("accept");
+        close(fd);
+        return 1;
+    }
+
+    printf("biri baglandi (fd=%d)\n",baglanan);
+    sayac++;
+    printf("%d. bağlantı : ",sayac);
+    char tampon[256];
+    
+    struct satir_tampon st;
+    st.dolu = 0;
+    st.satir_no = 1;
+    st.oturum_no = -1;
+
+    while (1)
+    {
+        int n = recv(baglanan,tampon,sizeof(tampon)-1,0);
+        if (n == -1)
+        {
+            perror("recv");
             break;
         }
-
-        if (cevap[0] != '\0')   //boş girdide söylenecek bir şey yok
+        if (n == 0)
         {
-            printf("%s\n",cevap);
+            printf("karşı taraf bağlantıyı kesti\n");
+            break;
         }
+    if (parca_isle(&st, baglanan, tampon, n) == 0)
+    {
+    break;
+    }    
     }
+    close(baglanan);
+    }
+
+    close(fd);
+
     return 0;
+    
 }
 
 /*backend: bir satır alır, ekranda görünecek cevabı cevap dizisine yazar*/
@@ -645,4 +767,142 @@ int guncelle(char soru[], char yeni_cevap[])
     }
 
     return bulundu;
+}
+int parca_isle(struct satir_tampon *tampon, int baglanan, char parca[], int n)
+{
+
+for (int d=0;d < n;d++)
+{
+    if (parca[d] == '\r') continue;
+
+    if (parca[d] != '\n' && tampon->dolu < ISTEK_BOYUT - 1)   //'\0'a yer kalsın
+    {
+        tampon->veri[tampon->dolu] = parca[d];  
+        tampon->dolu++;
+    }
+            
+    else if (parca[d] == '\n') 
+    {
+        tampon->veri[tampon->dolu] = '\0';
+
+        if (tampon->satir_no == 1)   //istek satırı: "GET /?soru=2+3 HTTP/1.1"
+        {
+            if (sscanf(tampon->veri, "GET /?soru=%299s", tampon->soru) != 1)   //299: KODLU_SORU_BOYUT - 1
+            {
+                tampon->soru[0] = '\0';   //kalıp tutmadı: soru yok (ör. "GET /" ya da favicon)
+            }
+            else
+            {
+                url_coz(tampon->soru);   //"ankara%20ka%C3%A7" → "ankara kaç"
+            }
+        }
+        else if (strncmp(tampon->veri, "Cookie:", 7) == 0)   //3. adım: "Cookie:" ile başlayan satır mı?
+        {
+            char *yer = strstr(tampon->veri, "oturum=");      //satırın içinde "oturum=" nerede?
+            if (yer != NULL)
+            {
+                sscanf(yer, "oturum=%d", &tampon->oturum_no);
+            }
+        }
+        else if (tampon->dolu == 0)   //boş satır: istek bitti
+        {
+            /*4. adım: bu tarayıcının oturumunu bul, yoksa yeni aç*/
+            int yeni = 0;   //bu istekte yeni oturum açıldı mı? (açıldıysa Set-Cookie yollayacağız)
+
+            if (tampon->oturum_no < 0 || tampon->oturum_no >= oturum_sayisi)   //çerez yok ya da geçersiz
+            {
+                if (oturum_sayisi == MAX_OTURUM)   //dizi doldu: baştan başla (eski oturumlar unutulur)
+                {
+                    oturum_sayisi = 0;
+                }
+                tampon->oturum_no = oturum_sayisi;
+                oturum_sayisi++;
+                memset(&oturumlar[tampon->oturum_no], 0, sizeof(struct oturum));   //durum = BOSTA, onay = 0
+                yeni = 1;
+            }
+
+            struct oturum *o = &oturumlar[tampon->oturum_no];
+            printf("oturum %d: [%s]\n", tampon->oturum_no, tampon->soru);   //sunucu ekranında görelim
+
+            char girdi[GIRDI_BOYUT];
+            char cevap[CEVAP_BOYUT];
+            cevap[0] = '\0';                      //soru yoksa cevap boş kalsın
+
+            if (tampon->soru[0] != '\0')          //soru varsa
+            {
+                snprintf(girdi, sizeof(girdi), "%.98s", tampon->soru);   //soruyu girdi'ye kopyala (en fazla 98 harf)
+                strcat(girdi, "\n");                                        //sonuna \n ekle
+                isle(o, girdi, cevap);                                      //cevap artık cevap dizisinde
+            }
+            yolla(baglanan,"HTTP/1.1 200 OK\r\n"
+                                "Content-Type: text/html; charset=utf-8\r\n"
+                                "Connection: close\r\n");
+
+            if (yeni == 1)   //5. adım: yeni oturumsa numarasını tarayıcıya söyle (boş satırdan ÖNCE)
+            {
+                char cerez[50];
+                snprintf(cerez, sizeof(cerez), "Set-Cookie: oturum=%d\r\n", tampon->oturum_no);
+                yolla(baglanan, cerez);
+            }
+
+            yolla(baglanan, "\r\n");   //başlıklar bitti
+            yolla(baglanan,"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+                                "<title>mind</title></head><body>"
+                                "<h1>mind</h1>"
+                                "<p>bugün ne öğrenmek istersiniz</p>"
+                                "<form action=\"/\" method=\"get\">"
+                                "<input name=\"soru\" autofocus> <button>sor</button>"
+                                "</form>"
+                                "<p style=\"white-space: pre-line\">");
+            yolla(baglanan, cevap);
+            yolla(baglanan, "</p></body></html>");
+
+            return 0;   //bağlantıyı kapat: tarayıcı "sayfa bitti" anlar
+
+        }
+        //diğer satırlar (Host:, User-Agent: ...) hiçbir şey yapmadan geçiyor
+
+        tampon->dolu = 0;
+        tampon->satir_no++;
+    }
+        
+}
+return 1;
+}
+
+/*tarayıcının adres kodlamasını geri alır: '+' → boşluk, "%XX" → XX onaltılık sayısının baytı*/
+/*sonuç hep girdiden kısa ya da eşit olduğu için aynı dizinin üstüne yazıyoruz:*/
+/*i okuma yeri, y yazma yeri; i hep y'nin önünde olduğundan okunmamış bir şeyin üstüne yazılmıyor*/
+void url_coz(char s[])
+{
+    int y = 0;
+
+    for (int i = 0; s[i] != '\0'; i++)
+    {
+        int deger;
+        int okunan;
+
+        if (s[i] == '+')
+        {
+            s[y] = ' ';
+            y++;
+        }
+        else if (s[i] == '%' && sscanf(&s[i+1], "%2x%n", &deger, &okunan) == 1)
+        {
+            /*%2x: en fazla 2 haneli onaltılık sayı ("C3" → 195), %n: kaç karakter okundu*/
+            s[y] = deger;
+            y++;
+            i += okunan;   //hex haneleri atla (döngünün i++'sı da %'yi atlıyor)
+        }
+        else
+        {
+            s[y] = s[i];   //sıradan harf (ya da arkası hex olmayan %): olduğu gibi
+            y++;
+        }
+    }
+    s[y] = '\0';
+}
+void yolla(int fd, char s[])
+{
+    send(fd, s, strlen(s), 0);
 }
