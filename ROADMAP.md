@@ -39,10 +39,13 @@ only ask questions.
     - 10.5 **[DONE]** Browser: the server speaks HTTP. It reads the question from
       `GET /?soru=...` (URL decoding), skips the headers up to the empty line, and
       returns a small HTML page with a form and the answer.
-    - 10.6 Sessions with cookies: each browser gets an id, and the server keeps one
+    - 10.6 **[DONE]** Sessions with cookies: each browser gets an id, and the server keeps one
       session struct per id, so admin login and multi-step flows work in the browser.
-    - 10.7 Security and robustness: overflow checks, malformed requests, plain-text
-      passwords, concurrent file writes.
+    - 10.7 **[DONE]** Security and robustness: random session cookies (`getrandom`,
+      HttpOnly, SameSite=Strict), questions sent with POST and a password field, HTML
+      escaping of answers (XSS), 400/404/413 for malformed requests, receive timeout,
+      no crash on closed connections (`MSG_NOSIGNAL`), hashed admin passwords (`crypt`).
+      Concurrent file writes are not an issue yet: the server handles one connection at a time.
     - 10.8 Deployment: a VPS (or home machine + port forwarding), Caddy/nginx in front
       for HTTPS, and the server started automatically.
 11. **(Optional) Real database**: SQLite instead of the record file.

@@ -6,6 +6,10 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netdb.h>
+#include <strings.h>      //strncasecmp: büyük/küçük harf farketmeden karşılaştırma ("Cookie:" = "cookie:")
+#include <sys/time.h>     //struct timeval: recv için zaman aşımı
+#include <sys/random.h>   //getrandom: işletim sisteminden tahmin edilemez rastgele baytlar
+#include <crypt.h>        //crypt: şifre hash'i (derlerken -lcrypt gerekiyor)
 
 #define GIRDI_BOYUT 100   //main'in klavyeden okuduğu satırın boyutu
 #define CEVAP_BOYUT 300   //cevap dizisinin boyutu (dosyadan gelen cevap + önündeki yazı sığsın diye daha büyük)
@@ -20,27 +24,44 @@
 #define EVET_HAYIR      6   //öğrenme: "biliyor musun?" sorusunun cevabı bekleniyor
 #define OGRET_CEVAP     7   //öğrenme: öğretilecek cevap bekleniyor
 
+/*10.7: çerez artık 0,1,2 gibi tahmin edilebilir bir sıra numarası değil, 32 haneli rastgele bir anahtar.*/
+/*16 rastgele bayt, her bayt 2 onaltılık hane ("a3") olarak yazılıyor: 16*2 = 32 hane + '\0'*/
+#define ANAHTAR_BOYUT 33
+
 /*isle'nin çağrılar arasında unutmaması gereken her şey*/
 struct oturum {
     int durum;                  //yukarıdaki durumlardan biri
     int onay;                   //admin girişi onayı
     char bekleyen[GIRDI_BOYUT]; //bir sonraki adıma kadar saklanan şey
+    char anahtar[ANAHTAR_BOYUT];//bu oturumun çerezi; boşsa ("") bu yer kullanılmıyor
 };
 /*tarayıcının yolladığı satırlar bizim sorulardan uzun: kodlanmış Türkçe harf 6 karakter (ç → %C3%A7),*/
 /*User-Agent gibi başlıklar 100 karakteri rahat geçiyor*/
 #define ISTEK_BOYUT 1024
 #define KODLU_SORU_BOYUT 300   //url_coz'dan önceki soru (çözülünce kısalıyor)
+#define MAX_SATIR 100          //bir istekte en fazla bu kadar başlık satırı kabul ediyoruz
+#define ZAMAN_ASIMI 3          //saniye: bu kadar süre hiçbir şey yollamayan bağlantıyı kapatıyoruz
 
 #define MAX_OTURUM 100
 struct oturum oturumlar[MAX_OTURUM];   //bütün tarayıcıların oturumları, bağlantı kapanınca silinmiyor
-int oturum_sayisi = 0;                 //şimdiye kadar kaç oturum açıldı (= sıradaki boş yer)
+int sonraki_yer = 0;                   //yeni oturum dizinin neresine yazılacak (dolunca baştan)
+
+/*isteğin hangi yöntemle geldiği (istek satırının ilk kelimesi)*/
+#define YONTEM_YOK  0   //henüz okumadık ya da tanımadığımız bir şey geldi
+#define YONTEM_GET  1   //sayfayı ilk açış: soru yok
+#define YONTEM_POST 2   //form gönderildi: soru isteğin gövdesinde
 
 struct satir_tampon {
     char veri[ISTEK_BOYUT];
     int dolu;
-    char soru[KODLU_SORU_BOYUT];
     int satir_no;
-    int oturum_no;
+    int yontem;                    //YONTEM_ ile başlayanlardan biri
+    int yol_dogru;                 //istenen adres "/" mi? (favicon.ico gibi şeylere 404 diyoruz)
+    char cerez[ANAHTAR_BOYUT];     //tarayıcının yolladığı anahtar ("" = çerez yok)
+    int govde_boyu;                //Content-Length: başlıklardan sonra kaç bayt gövde gelecek
+    int govdede;                   //1 = başlıklar bitti, şimdi gövdeyi okuyoruz
+    char govde[KODLU_SORU_BOYUT + 10];   //"soru=..." (+10: "soru=" ve '\0' için yer)
+    int govde_dolu;
 };
 
 /*fonksiyonlar*/
@@ -55,8 +76,13 @@ struct satir_tampon {
     int unut(char soru[]);
     int guncelle(char soru[], char yeni_cevap[]);
     int parca_isle(struct satir_tampon *tampon, int baglanan, char parca[], int n);
+    int cevapla(struct satir_tampon *tampon, int baglanan);
+    void hata_yolla(int fd, char durum[], char mesaj[]);
+    struct oturum *oturum_bul(char anahtar[], int *yeni);
     void url_coz(char s[]);
     void yolla(int fd, char s[]);
+    void yolla_kacisli(int fd, char s[]);
+    int sifre_uret(void);
 
 /*bilgi kayıt dosyaları*/
 
@@ -68,9 +94,14 @@ struct satir_tampon {
 /*10.4'te fgets yerine "ağdan oku", printf yerine "ağa yaz" gelecek, isle değişmeyecek*/
 int sayac = 0;
 
-int main(void)
+int main(int argc, char *argv[])
 {
-
+    /*"./test_updated sifre" diye çalıştırılırsa sunucu açılmaz: şifre sorup hash'ini ekrana yazar*/
+    /*argc = kaç kelime yazıldı (programın adı dahil), argv = o kelimeler*/
+    if (argc == 2 && strcmp(argv[1], "sifre") == 0)
+    {
+        return sifre_uret();
+    }
 
     struct addrinfo ipucu, *liste, *p;
     /*adres bilgilerimiz bu struct'ta kayıtlı*/
@@ -162,11 +193,16 @@ int main(void)
     sayac++;
     printf("%d. bağlantı : ",sayac);
     char tampon[256];
-    
+
+    /*10.7: sunucumuz aynı anda tek bağlantıyla ilgileniyor. Bağlanıp hiçbir şey yollamayan biri*/
+    /*(ya da tarayıcının "belki lazım olur" diye önceden açtığı boş bağlantı) recv'de herkesi sonsuza kadar*/
+    /*bekletirdi. Bu ayarla recv en fazla ZAMAN_ASIMI saniye bekleyip -1 döndürüyor, biz de bağlantıyı kapatıyoruz*/
+    struct timeval sure = {ZAMAN_ASIMI, 0};   //{saniye, mikrosaniye}
+    setsockopt(baglanan, SOL_SOCKET, SO_RCVTIMEO, &sure, sizeof(sure));
+
     struct satir_tampon st;
-    st.dolu = 0;
+    memset(&st, 0, sizeof(st));   //bütün sayılar 0, bütün diziler "" (yontem = YONTEM_YOK, cerez = "")
     st.satir_no = 1;
-    st.oturum_no = -1;
 
     while (1)
     {
@@ -373,7 +409,7 @@ int isle(struct oturum *o, char girdi[], char cevap[]){
 
             if (bul(girdi,bulunan) == 1)   //kayıtlı soru: cevap hemen hazır, durum değişmez
             {
-                snprintf(cevap,CEVAP_BOYUT,"sorunuzun cevabı =:%s",bulunan);
+                snprintf(cevap,CEVAP_BOYUT,"%s",bulunan);
             }
             else if (o->onay == 1)   //admin only: öğrenmeye başla
             {
@@ -543,15 +579,33 @@ int giris_kontrol(char ad[], char sifre[])
     char kayitli_sifre[100];
     int sonuc = 0;
 
+    /*10.7: dosyada artık şifrenin kendisi değil hash'i duruyor ("$y$j9T$..." gibi). Hash tek yönlü bir*/
+    /*karıştırma: şifreden hash hesaplanır ama hash'ten şifre geri bulunamaz. Kontrol için girilen şifrenin*/
+    /*hash'ini hesaplayıp kayıtlı hash ile karşılaştırıyoruz. crypt'e ikinci parametre olarak kayıtlı hash'i*/
+    /*veriyoruz çünkü içinde "hangi yöntem ve hangi tuz (salt)" bilgisi var; crypt aynısını kullanıyor*/
+    char sade_sifre[100];
+    snprintf(sade_sifre, sizeof(sade_sifre), "%s", sifre);
+    sade_sifre[strcspn(sade_sifre, "\n")] = '\0';   //strcspn: ilk \n'nin yeri (yoksa sonun yeri); oraya \0 koyuyoruz
+
     while (fgets(okuyucu,sizeof(okuyucu),admin) != NULL)   //kullanıcı ad
     {
-        if (fgets(kayitli_sifre,sizeof(kayitli_sifre),admin) == NULL) {break;}   //sifre
+        if (fgets(kayitli_sifre,sizeof(kayitli_sifre),admin) == NULL) {break;}   //sifre hash'i
 
         if (strcmp(ad,okuyucu) == 0)
         {
-            if (strcmp(sifre,kayitli_sifre) == 0)
+            kayitli_sifre[strcspn(kayitli_sifre, "\n")] = '\0';
+
+            if (kayitli_sifre[0] != '$')   //hash'ler hep $ ile başlar; bu eski, açık yazılmış bir şifre
             {
-                sonuc = 1;
+                printf("UYARI: yetkililer dosyasında şifre hash'lenmemiş. './test_updated sifre' ile hash üretin\n");
+            }
+            else
+            {
+                char *hesaplanan = crypt(sade_sifre, kayitli_sifre);
+                if (hesaplanan != NULL && strcmp(hesaplanan, kayitli_sifre) == 0)
+                {
+                    sonuc = 1;
+                }
             }
             break;
         }
@@ -597,15 +651,15 @@ int hesapla(char soru[], char cevap[]){
 
     if (i == '+')
     {
-        snprintf(cevap,CEVAP_BOYUT,"sorunuzun cevabı =:%d",s1+s2);
+        snprintf(cevap,CEVAP_BOYUT,"%d",s1+s2);
     }
     else if (i == '-')
     {
-        snprintf(cevap,CEVAP_BOYUT,"sorunuzun cevabı =:%d",s1-s2);
+        snprintf(cevap,CEVAP_BOYUT,"%d",s1-s2);
     }
     else if (i == '*')
     {
-        snprintf(cevap,CEVAP_BOYUT,"sorunuzun cevabı =:%d",s1*s2);
+        snprintf(cevap,CEVAP_BOYUT,"%d",s1*s2);
     }
     else if (i == '/')
     {
@@ -615,7 +669,7 @@ int hesapla(char soru[], char cevap[]){
         }
         else
         {
-            snprintf(cevap,CEVAP_BOYUT,"sorunuzun cevabı =:%d",s1/s2);
+            snprintf(cevap,CEVAP_BOYUT,"%d",s1/s2);
         }
     }
     else
@@ -768,106 +822,269 @@ int guncelle(char soru[], char yeni_cevap[])
 
     return bulundu;
 }
+/*isteği harf harf okur. Satır bitince ne olduğuna bakar (istek satırı, Cookie, Content-Length, boş satır).*/
+/*Başlıklar bitince, POST ise gövdeyi de okur. İstek tamamen gelince cevapla'yı çağırır.*/
+/*bağlantı kapanmalıysa 0, daha veri bekliyorsak 1 döndürür*/
 int parca_isle(struct satir_tampon *tampon, int baglanan, char parca[], int n)
 {
-
-for (int d=0;d < n;d++)
-{
-    if (parca[d] == '\r') continue;
-
-    if (parca[d] != '\n' && tampon->dolu < ISTEK_BOYUT - 1)   //'\0'a yer kalsın
+    for (int d = 0; d < n; d++)
     {
-        tampon->veri[tampon->dolu] = parca[d];  
-        tampon->dolu++;
-    }
-            
-    else if (parca[d] == '\n') 
-    {
+        /*10.7: POST'ta başlıklardan sonra bir gövde gelir ("soru=ankara+ka%C3%A7"). Gövde satır değildir,*/
+        /*sonunda \n yoktur; kaç bayt olduğunu Content-Length başlığı söyler. O kadar bayt sayıp duruyoruz*/
+        if (tampon->govdede == 1)
+        {
+            tampon->govde[tampon->govde_dolu] = parca[d];   //govde_boyu'nu baştan sınırladık, taşmaz
+            tampon->govde_dolu++;
+            if (tampon->govde_dolu == tampon->govde_boyu)
+            {
+                tampon->govde[tampon->govde_dolu] = '\0';
+                return cevapla(tampon, baglanan);
+            }
+            continue;
+        }
+
+        if (parca[d] == '\r') continue;
+
+        if (parca[d] != '\n')
+        {
+            if (tampon->dolu < ISTEK_BOYUT - 1)   //'\0'a yer kalsın; sığmayan kısım atılıyor
+            {
+                tampon->veri[tampon->dolu] = parca[d];
+                tampon->dolu++;
+            }
+            continue;
+        }
+
+        /*buraya geldiysek bir satır bitti*/
         tampon->veri[tampon->dolu] = '\0';
 
-        if (tampon->satir_no == 1)   //istek satırı: "GET /?soru=2+3 HTTP/1.1"
+        if (tampon->satir_no == 1)   //istek satırı: "GET / HTTP/1.1" ya da "POST / HTTP/1.1"
         {
-            if (sscanf(tampon->veri, "GET /?soru=%299s", tampon->soru) != 1)   //299: KODLU_SORU_BOYUT - 1
+            char yontem[8];
+            char yol[64];
+            /*%7s: en fazla 7 harf (yontem[8]'e sığsın), %63s aynı şekilde. İki parça okunamazsa bozuk istek*/
+            if (sscanf(tampon->veri, "%7s %63s", yontem, yol) == 2)
             {
-                tampon->soru[0] = '\0';   //kalıp tutmadı: soru yok (ör. "GET /" ya da favicon)
-            }
-            else
-            {
-                url_coz(tampon->soru);   //"ankara%20ka%C3%A7" → "ankara kaç"
+                if (strcmp(yontem, "GET") == 0)  tampon->yontem = YONTEM_GET;
+                if (strcmp(yontem, "POST") == 0) tampon->yontem = YONTEM_POST;
+                if (strcmp(yol, "/") == 0)       tampon->yol_dogru = 1;
             }
         }
-        else if (strncmp(tampon->veri, "Cookie:", 7) == 0)   //3. adım: "Cookie:" ile başlayan satır mı?
+        else if (strncasecmp(tampon->veri, "Cookie:", 7) == 0)
         {
-            char *yer = strstr(tampon->veri, "oturum=");      //satırın içinde "oturum=" nerede?
+            char *yer = strstr(tampon->veri, "oturum=");
             if (yer != NULL)
             {
-                sscanf(yer, "oturum=%d", &tampon->oturum_no);
+                /*%32[0-9a-f]: sadece 0-9 ve a-f harflerinden en fazla 32 tane. Başka bir şey gelirse orada durur*/
+                sscanf(yer, "oturum=%32[0-9a-f]", tampon->cerez);
             }
         }
-        else if (tampon->dolu == 0)   //boş satır: istek bitti
+        else if (strncasecmp(tampon->veri, "Content-Length:", 15) == 0)
         {
-            /*4. adım: bu tarayıcının oturumunu bul, yoksa yeni aç*/
-            int yeni = 0;   //bu istekte yeni oturum açıldı mı? (açıldıysa Set-Cookie yollayacağız)
-
-            if (tampon->oturum_no < 0 || tampon->oturum_no >= oturum_sayisi)   //çerez yok ya da geçersiz
+            sscanf(tampon->veri + 15, "%d", &tampon->govde_boyu);   //+15: "Content-Length:" kısmını atla
+        }
+        else if (tampon->dolu == 0)   //boş satır: başlıklar bitti
+        {
+            if (tampon->yontem == YONTEM_POST && tampon->govde_boyu > 0)
             {
-                if (oturum_sayisi == MAX_OTURUM)   //dizi doldu: baştan başla (eski oturumlar unutulur)
+                /*gövde govde dizisine sığmayacak kadar büyükse (ya da sayı saçmaysa) hiç okumuyoruz*/
+                if (tampon->govde_boyu > (int)sizeof(tampon->govde) - 1)
                 {
-                    oturum_sayisi = 0;
+                    hata_yolla(baglanan, "413 Payload Too Large", "soru çok uzun");
+                    return 0;
                 }
-                tampon->oturum_no = oturum_sayisi;
-                oturum_sayisi++;
-                memset(&oturumlar[tampon->oturum_no], 0, sizeof(struct oturum));   //durum = BOSTA, onay = 0
-                yeni = 1;
+                tampon->govdede = 1;   //sonraki baytlar gövde
+                continue;
             }
-
-            struct oturum *o = &oturumlar[tampon->oturum_no];
-            printf("oturum %d: [%s]\n", tampon->oturum_no, tampon->soru);   //sunucu ekranında görelim
-
-            char girdi[GIRDI_BOYUT];
-            char cevap[CEVAP_BOYUT];
-            cevap[0] = '\0';                      //soru yoksa cevap boş kalsın
-
-            if (tampon->soru[0] != '\0')          //soru varsa
-            {
-                snprintf(girdi, sizeof(girdi), "%.98s", tampon->soru);   //soruyu girdi'ye kopyala (en fazla 98 harf)
-                strcat(girdi, "\n");                                        //sonuna \n ekle
-                isle(o, girdi, cevap);                                      //cevap artık cevap dizisinde
-            }
-            yolla(baglanan,"HTTP/1.1 200 OK\r\n"
-                                "Content-Type: text/html; charset=utf-8\r\n"
-                                "Connection: close\r\n");
-
-            if (yeni == 1)   //5. adım: yeni oturumsa numarasını tarayıcıya söyle (boş satırdan ÖNCE)
-            {
-                char cerez[50];
-                snprintf(cerez, sizeof(cerez), "Set-Cookie: oturum=%d\r\n", tampon->oturum_no);
-                yolla(baglanan, cerez);
-            }
-
-            yolla(baglanan, "\r\n");   //başlıklar bitti
-            yolla(baglanan,"<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-                                "<title>mind</title></head><body>"
-                                "<h1>mind</h1>"
-                                "<p>bugün ne öğrenmek istersiniz</p>"
-                                "<form action=\"/\" method=\"get\">"
-                                "<input name=\"soru\" autofocus> <button>sor</button>"
-                                "</form>"
-                                "<p style=\"white-space: pre-line\">");
-            yolla(baglanan, cevap);
-            yolla(baglanan, "</p></body></html>");
-
-            return 0;   //bağlantıyı kapat: tarayıcı "sayfa bitti" anlar
-
+            return cevapla(tampon, baglanan);   //gövde yok: istek tamam
         }
         //diğer satırlar (Host:, User-Agent: ...) hiçbir şey yapmadan geçiyor
 
         tampon->dolu = 0;
         tampon->satir_no++;
+
+        if (tampon->satir_no > MAX_SATIR)   //bitmeyen başlık yağmuru: kesiyoruz
+        {
+            hata_yolla(baglanan, "400 Bad Request", "istek çok uzun");
+            return 0;
+        }
     }
-        
+    return 1;
 }
-return 1;
+
+/*istek tamamen geldi: oturumu bul, soruyu isle'ye ver, sayfayı yolla. Her zaman 0 döndürür (bağlantıyı kapat)*/
+int cevapla(struct satir_tampon *tampon, int baglanan)
+{
+    /*10.7: tanımadığımız istekleri isle'ye hiç sokmuyoruz*/
+    if (tampon->yontem == YONTEM_YOK)
+    {
+        hata_yolla(baglanan, "400 Bad Request", "istek anlaşılamadı");
+        return 0;
+    }
+    if (tampon->yol_dogru == 0)   //favicon.ico, /admin, /../../etc/passwd ... hepsine aynı cevap
+    {
+        hata_yolla(baglanan, "404 Not Found", "böyle bir sayfa yok");
+        return 0;
+    }
+
+    int yeni;
+    struct oturum *o = oturum_bul(tampon->cerez, &yeni);
+
+    char girdi[GIRDI_BOYUT];
+    char cevap[CEVAP_BOYUT];
+    cevap[0] = '\0';   //soru yoksa cevap boş kalsın
+
+    /*soru sadece POST'un gövdesinde gelir. GET = sayfayı ilk açış, soru yok*/
+    if (tampon->yontem == YONTEM_POST && strncmp(tampon->govde, "soru=", 5) == 0)
+    {
+        char *soru = tampon->govde + 5;   //"soru=" kısmından sonrası
+        soru[strcspn(soru, "&")] = '\0';  //formda başka alan olursa "&" ile ayrılır; ilk alandan sonrasını at
+        url_coz(soru);
+
+        /*şifre yazılıyorsa sunucu ekranına bile yazmıyoruz: ekranı gören şifreyi görmesin*/
+        if (o->durum == SIFRE_BEKLE)
+        {
+            printf("[şifre gizlendi]\n");
+        }
+        else
+        {
+            printf("[%s]\n", soru);
+        }
+
+        snprintf(girdi, sizeof(girdi), "%.98s", soru);   //en fazla 98 harf
+        strcat(girdi, "\n");
+        isle(o, girdi, cevap);
+    }
+    else
+    {
+        printf("[sayfa açıldı]\n");
+    }
+
+    yolla(baglanan, "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html; charset=utf-8\r\n"
+                    "Cache-Control: no-store\r\n"   //tarayıcı sayfayı (içindeki cevapları) diske saklamasın
+                    "Connection: close\r\n");
+
+    if (yeni == 1)   //yeni oturumsa anahtarını tarayıcıya söyle (boş satırdan ÖNCE)
+    {
+        char cerez[150];
+        /*HttpOnly: sayfadaki JavaScript bu çereze dokunamaz (biri sayfaya kod sokmayı başarsa bile çalamaz)*/
+        /*SameSite=Strict: başka bir site, kullanıcının tarayıcısına bizim siteye istek attırırsa çerez gitmez*/
+        snprintf(cerez, sizeof(cerez), "Set-Cookie: oturum=%s; Path=/; HttpOnly; SameSite=Strict\r\n", o->anahtar);
+        yolla(baglanan, cerez);
+    }
+
+    yolla(baglanan, "\r\n");   //başlıklar bitti
+
+    /*sayfanın görünüşü: <style> içindeki CSS kuralları "hangi etiket nasıl görünsün" der.
+      C açısından hiçbir şey değişmedi: hepsi yine yolla() ile giden sabit metinler.*/
+    yolla(baglanan, "<!DOCTYPE html><html lang=\"tr\"><head><meta charset=\"utf-8\">"
+                    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"   //telefonda düzgün görünsün
+                    "<title>mind</title>"
+                    "<style>"
+                    "*{box-sizing:border-box}"
+                    "body{margin:0;min-height:100vh;display:flex;align-items:flex-start;justify-content:center;"
+                        "padding:12vh 16px 32px;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;"
+                        "background:linear-gradient(160deg,#eef2ff 0%,#fdf4ff 100%);color:#1e1b4b}"
+                    ".kart{width:100%;max-width:560px;background:#fff;border-radius:20px;padding:32px;"
+                        "box-shadow:0 10px 40px rgba(76,29,149,.12)}"
+                    "h1{margin:0;font-size:2.4rem;letter-spacing:-.03em;"
+                        "background:linear-gradient(90deg,#4f46e5,#c026d3);-webkit-background-clip:text;"
+                        "background-clip:text;color:transparent}"
+                    ".alt{margin:4px 0 24px;color:#6b7280}"
+                    "form{display:flex;gap:8px}"
+                    "input{flex:1;min-width:0;padding:12px 16px;font-size:1rem;border:2px solid #e0e7ff;"
+                        "border-radius:12px;outline:none;transition:border-color .15s}"
+                    "input:focus{border-color:#6366f1}"
+                    "button{padding:12px 20px;font-size:1rem;font-weight:600;color:#fff;border:0;"
+                        "border-radius:12px;background:#4f46e5;cursor:pointer}"
+                    "button:hover{background:#4338ca}"
+                    ".cevap{margin-top:24px;padding:16px 18px;background:#f5f3ff;border-left:4px solid #8b5cf6;"
+                        "border-radius:10px;white-space:pre-line;line-height:1.5}"
+                    ".etiket{display:block;font-size:.75rem;font-weight:700;text-transform:uppercase;"
+                        "letter-spacing:.08em;color:#7c3aed;margin-bottom:6px}"
+                    "</style></head><body><div class=\"kart\">"
+                    "<h1>mind</h1>"
+                    "<p class=\"alt\">bugün ne öğrenmek istersiniz?</p>"
+                    /*10.7: method="post": soru adres çubuğunda (?soru=...) değil, isteğin gövdesinde gidiyor.*/
+                    /*böylece şifre tarayıcı geçmişine ve sunucu kayıtlarına adres olarak düşmüyor*/
+                    "<form action=\"/\" method=\"post\">");
+
+    /*isle şifre bekliyorsa kutu type="password": yazılanlar ••• olarak görünür*/
+    if (o->durum == SIFRE_BEKLE)
+    {
+        yolla(baglanan, "<input type=\"password\" name=\"soru\" placeholder=\"şifre\" autocomplete=\"current-password\" autofocus>");
+    }
+    else
+    {
+        yolla(baglanan, "<input name=\"soru\" placeholder=\"bir soru yazın...\" autocomplete=\"off\" autofocus>");
+    }
+
+    yolla(baglanan, "<button>sor</button></form>");
+
+    if (cevap[0] != '\0')   //cevap varsa kutuyu göster, yoksa boş kutu çizme
+    {
+        yolla(baglanan, "<div class=\"cevap\"><span class=\"etiket\">mind</span>");
+        yolla_kacisli(baglanan, cevap);   //10.7: cevaptaki < > & " sayfanın bir parçası sanılmasın
+        yolla(baglanan, "</div>");
+    }
+    yolla(baglanan, "</div></body></html>");
+
+    return 0;   //bağlantıyı kapat: tarayıcı "sayfa bitti" anlar
+}
+
+/*anahtarı verilen oturumu bulur. Bulamazsa (çerez yok, yanlış ya da sunucu yeniden başladı) yeni oturum açar*/
+/*ve *yeni'yi 1 yapar (cevapla Set-Cookie yollasın diye). Her zaman bir oturum döndürür*/
+struct oturum *oturum_bul(char anahtar[], int *yeni)
+{
+    *yeni = 0;
+
+    if (anahtar[0] != '\0')   //boş çerez hiçbir oturumla eşleşmesin (boş yerlerin anahtarı da "")
+    {
+        for (int i = 0; i < MAX_OTURUM; i++)
+        {
+            if (strcmp(oturumlar[i].anahtar, anahtar) == 0)
+            {
+                return &oturumlar[i];
+            }
+        }
+    }
+
+    /*yeni oturum: dizi dolduysa en eski oturumun yerine yazıyoruz (o kişi yeni bir oturumla devam eder)*/
+    struct oturum *o = &oturumlar[sonraki_yer];
+    sonraki_yer = (sonraki_yer + 1) % MAX_OTURUM;   //% MAX_OTURUM: 99'dan sonra 0'a dön
+    memset(o, 0, sizeof(struct oturum));            //durum = BOSTA, onay = 0
+
+    /*getrandom: işletim sisteminden 16 tahmin edilemez bayt. rand() kullanmıyoruz çünkü rand'ın sırası*/
+    /*birkaç sayı görülünce tahmin edilebilir; çerez tahmin edilirse biri admin oturumunu ele geçirir*/
+    unsigned char bayt[16];
+    if (getrandom(bayt, sizeof(bayt), 0) != (ssize_t)sizeof(bayt))
+    {
+        perror("getrandom");   //neredeyse imkânsız; olursa anahtar boş kalır ve oturum hiç bulunamaz
+        *yeni = 1;
+        return o;
+    }
+    for (int i = 0; i < 16; i++)
+    {
+        snprintf(&o->anahtar[i*2], 3, "%02x", bayt[i]);   //her bayt 2 hane: 171 → "ab"
+    }
+
+    *yeni = 1;
+    return o;
+}
+
+/*hata durumunda kısa bir sayfa yollar. durum = "404 Not Found" gibi*/
+void hata_yolla(int fd, char durum[], char mesaj[])
+{
+    char metin[300];
+    snprintf(metin, sizeof(metin),
+             "HTTP/1.1 %s\r\n"
+             "Content-Type: text/plain; charset=utf-8\r\n"
+             "Connection: close\r\n"
+             "\r\n"
+             "%s\n", durum, mesaj);
+    yolla(fd, metin);
+    printf("[hata: %s]\n", durum);
 }
 
 /*tarayıcının adres kodlamasını geri alır: '+' → boşluk, "%XX" → XX onaltılık sayısının baytı*/
@@ -902,7 +1119,74 @@ void url_coz(char s[])
     }
     s[y] = '\0';
 }
+
+/*10.7: MSG_NOSIGNAL: karşı taraf bağlantıyı kapattıktan sonra send yaparsak Linux programa SIGPIPE*/
+/*sinyali yollar ve bu sinyal varsayılan olarak programı öldürür. Yani sayfayı yüklenirken kapatan*/
+/*biri bütün sunucuyu kapatabilirdi. Bu bayrakla send sadece -1 döndürüyor, sunucu çalışmaya devam ediyor*/
 void yolla(int fd, char s[])
 {
-    send(fd, s, strlen(s), 0);
+    send(fd, s, strlen(s), MSG_NOSIGNAL);
+}
+
+/*s'yi HTML'e güvenle koyar: tarayıcının "etiket" sanacağı karakterleri adlarıyla yazar.*/
+/*örnek: cevap "<b>merhaba</b>" ise tarayıcı kalın "merhaba" değil, harfi harfine "<b>merhaba</b>" gösterir.*/
+/*bunu yapmasaydık biri cevap olarak <script>...</script> öğretip sayfayı açan herkesin tarayıcısında kod çalıştırabilirdi (XSS)*/
+void yolla_kacisli(int fd, char s[])
+{
+    char cikti[CEVAP_BOYUT * 6];   //en kötü durumda her harf 6 karaktere çıkar (" → &quot;)
+    int y = 0;
+
+    for (int i = 0; s[i] != '\0'; i++)   //url_coz'daki gibi: i okuma yeri, y yazma yeri
+    {
+        char *yerine = NULL;
+        if (s[i] == '<')       yerine = "&lt;";
+        else if (s[i] == '>')  yerine = "&gt;";
+        else if (s[i] == '&')  yerine = "&amp;";
+        else if (s[i] == '"')  yerine = "&quot;";
+        else if (s[i] == '\'') yerine = "&#39;";
+
+        if (yerine != NULL)
+        {
+            strcpy(&cikti[y], yerine);
+            y += strlen(yerine);
+        }
+        else
+        {
+            cikti[y] = s[i];
+            y++;
+        }
+    }
+    cikti[y] = '\0';
+    yolla(fd, cikti);
+}
+
+/*"./test_updated sifre" ile çalışır: şifreyi sorar, yetkililer dosyasına yazılacak hash'i ekrana basar*/
+int sifre_uret(void)
+{
+    char sifre[100];
+    printf("şifre: ");
+    fflush(stdout);   //"şifre: " \n ile bitmediği için hemen ekrana çıksın
+    if (fgets(sifre, sizeof(sifre), stdin) == NULL)
+    {
+        return 1;
+    }
+    sifre[strcspn(sifre, "\n")] = '\0';
+
+    /*crypt_gensalt: rastgele bir tuz (salt) üretir. Tuz sayesinde aynı şifreyi kullanan iki admin'in*/
+    /*hash'leri farklı çıkar; biri hazır "şifre → hash" tablolarıyla şifreyi bulamaz. NULL = en iyi varsayılan yöntem*/
+    char *tuz = crypt_gensalt(NULL, 0, NULL, 0);
+    if (tuz == NULL)
+    {
+        perror("crypt_gensalt");
+        return 1;
+    }
+    char *hash = crypt(sifre, tuz);
+    if (hash == NULL || hash[0] == '*')   //crypt hata olunca "*" ile başlayan bir şey döndürür
+    {
+        perror("crypt");
+        return 1;
+    }
+
+    printf("yetkililer dosyasında şifre satırını şununla değiştirin:\n%s\n", hash);
+    return 0;
 }
